@@ -50,11 +50,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
+import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
   applyServerSettingsPatch,
+  setProjectMcpServer,
   deriveLegacyProjectOverrides,
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
@@ -281,27 +283,6 @@ export function applyProviderInstanceMutation(
   return { ...settings, providerInstances, projectSettingsOverrides };
 }
 
-/** `settings` with one server in a project's overrides set, or removed with `null`; the rest is kept. */
-function setProjectMcpServer(
-  settings: ServerSettings,
-  projectId: ProjectId,
-  name: McpServerName,
-  server: McpServerProjectOverride | null,
-): ServerSettings {
-  const entry = settings.projectSettingsOverrides[projectId];
-  const { [name]: _replaced, ...others } = entry?.mcpServers ?? {};
-  return {
-    ...settings,
-    projectSettingsOverrides: {
-      ...settings.projectSettingsOverrides,
-      [projectId]: {
-        ...entry,
-        mcpServers: server === null ? others : { ...others, [name]: server },
-      },
-    },
-  };
-}
-
 const secretProviderConfigGuards = new Map(
   secretProviderDefinitions.definitions.map((definition) => [
     definition.kind as string,
@@ -356,6 +337,21 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+/** Applies an updater to one project's overrides without replacing concurrent changes. */
+function applyProjectSettingsOverridesUpdate(
+  settings: ServerSettings,
+  projectId: ProjectId,
+  update: (current: ProjectSettingsOverrides | undefined) => ProjectSettingsOverrides,
+): ServerSettings {
+  return {
+    ...settings,
+    projectSettingsOverrides: {
+      ...settings.projectSettingsOverrides,
+      [projectId]: update(settings.projectSettingsOverrides[projectId]),
+    },
+  };
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -382,6 +378,13 @@ export class ServerSettingsService extends Context.Service<
       projectId: ProjectId,
       name: McpServerName,
       server: McpServerProjectOverride | null,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
+    /** Updates one project's overrides on the latest settings so no other change is lost. */
+    readonly updateProjectSettingsOverrides: (
+      projectId: ProjectId,
+      update: (current: ProjectSettingsOverrides | undefined) => ProjectSettingsOverrides,
+      patch?: ProjectSettingsOverrides,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly withSettingsSnapshot: <A, E, R>(
@@ -417,6 +420,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       : {}),
   });
   const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
+  const changesPubSub = yield* PubSub.unbounded<ServerSettings>();
   const writeSemaphore = yield* Semaphore.make(1);
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
 
@@ -429,6 +433,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
         Effect.flatMap(normalizeServerSettings),
         Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
         Effect.map(resolveTextGenerationProvider),
+        Effect.tap((resolved) => PubSub.publish(changesPubSub, resolved)),
       ),
     );
 
@@ -453,10 +458,20 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       updateTestSettings((currentSettings) =>
         Effect.succeed(setProjectMcpServer(currentSettings, projectId, name, server)),
       ),
+    updateProjectSettingsOverrides: (projectId, update) =>
+      updateTestSettings((currentSettings) =>
+        Effect.succeed(applyProjectSettingsOverridesUpdate(currentSettings, projectId, update)),
+      ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
-    streamChanges: Stream.empty,
-    subscribeChanges: Effect.succeed(Stream.empty),
+    get streamChanges() {
+      return Stream.fromPubSub(changesPubSub);
+    },
+    get subscribeChanges() {
+      return PubSub.subscribe(changesPubSub).pipe(
+        Effect.map((subscription) => Stream.fromSubscription(subscription)),
+      );
+    },
   } satisfies ServerSettingsService["Service"];
 });
 
@@ -511,6 +526,22 @@ export const readServerSettingsFromDisk = Effect.gen(function* () {
     Option.isNone(raw) ? managed.defaults : decodeSettingsFile(raw.value, managed).settings,
   );
 }).pipe(Effect.withSpan("ServerSettings.readServerSettingsFromDisk"));
+
+/** Why the server rejects the settings file on disk and runs on defaults, if it does. */
+export const readServerSettingsFileFailure = Effect.gen(function* () {
+  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const fs = yield* FileSystem.FileSystem;
+  const { settings: managed } = yield* ManagedPolicy.ManagedPolicy;
+  const raw = yield* fs.readFileString(settingsPath).pipe(Effect.option);
+  if (Option.isNone(raw)) return Option.none<{ settingsPath: string; reason: string }>();
+  const { failure } = decodeSettingsFile(raw.value, managed);
+  if (failure === undefined) return Option.none();
+  const squashed = Cause.squash(failure);
+  return Option.some({
+    settingsPath,
+    reason: squashed instanceof Error ? squashed.message : String(squashed),
+  });
+}).pipe(Effect.withSpan("ServerSettings.readServerSettingsFileFailure"));
 const LegacyProviderSettingsJson = fromLenientJson(
   Schema.Struct({
     providers: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
@@ -536,7 +567,13 @@ function readMcpServerSnippet(entry: unknown): unknown {
           ...(sensitive && { sensitive }),
         }))
       : values;
-  const enabled = "enabled" in entry ? { enabled: entry.enabled } : {};
+  // Other agents' configs write `disabled`; an explicit `enabled` still wins.
+  const enabled =
+    "enabled" in entry
+      ? { enabled: entry.enabled }
+      : entry.disabled === true
+        ? { enabled: false }
+        : {};
   if (typeof entry.command === "string") {
     const { args, env } = entry;
     const transport = { type: "stdio", command: entry.command, args, env: variables(env) };
@@ -641,6 +678,7 @@ function decodeSettingsFile(
           defaultRuntimeMode: "approval-required",
           sidebarAutoSettleAfterDays: null,
           sidebarAutoSettleOnMerge: false,
+          promptSuggestionsEnabled: false,
         };
   return { settings, legacy: Exit.isSuccess(legacy) ? legacy.value : undefined, failure };
 }
@@ -1748,6 +1786,12 @@ const make = Effect.gen(function* () {
       updateAndPersistSettings({}, (current) =>
         Effect.succeed(setProjectMcpServer(current, projectId, name, server)),
       ),
+    updateProjectSettingsOverrides: (projectId, update, patch) =>
+      updateAndPersistSettings(
+        patch === undefined ? {} : { projectSettingsOverrides: { [projectId]: patch } },
+        (current) =>
+          Effect.succeed(applyProjectSettingsOverridesUpdate(current, projectId, update)),
+      ),
     withSettingsSnapshot,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
@@ -1761,3 +1805,21 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(ServerSettingsService, make);
+
+/**
+ * Whether the user turned off `server`'s MCP sign-in notice on this environment, or turned the
+ * agent's own server of that name off.
+ */
+export const mcpSignInNoticeDismissed = (
+  settings: Option.Option<ServerSettingsService["Service"]>,
+  server: string,
+) =>
+  Option.isNone(settings)
+    ? Effect.succeed(false)
+    : settings.value.getSettings.pipe(
+        Effect.map(
+          (current) =>
+            current.dismissedMcpSignIns.includes(server) || isAgentMcpServerOff(current, server),
+        ),
+        Effect.orElseSucceed(() => false),
+      );
